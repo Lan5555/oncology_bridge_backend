@@ -53,6 +53,10 @@ export class AuthGuard implements CanActivate {
     });
     if (!principal?.active)
       throw new UnauthorizedException('Account is inactive');
+    if (principal.email_verification_pending)
+      throw new UnauthorizedException(
+        'Verify your email address before signing in.',
+      );
     if (
       'account_type' in payload &&
       payload.account_type !== principal.account_type

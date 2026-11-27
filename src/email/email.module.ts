@@ -4,6 +4,8 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { EncryptionModule } from '../encryption/encryption.module';
 import { EmailOutbox } from './entities/email-outbox.entity';
 import { PasswordReset } from './entities/password-reset.entity';
+import { EmailVerificationCode } from './entities/email-verification-code.entity';
+import { EmailVerificationService } from './email-verification.service';
 import { EmailService } from './email.service';
 import { EmailEventsSubscriber } from './email-events.subscriber';
 import { EmailWorker } from './email-worker.service';
@@ -13,9 +15,18 @@ import { EmailWorker } from './email-worker.service';
   imports: [
     ConfigModule,
     EncryptionModule,
-    TypeOrmModule.forFeature([EmailOutbox, PasswordReset]),
+    TypeOrmModule.forFeature([
+      EmailOutbox,
+      PasswordReset,
+      EmailVerificationCode,
+    ]),
   ],
-  providers: [EmailService, EmailEventsSubscriber, EmailWorker],
-  exports: [EmailService],
+  providers: [
+    EmailService,
+    EmailVerificationService,
+    EmailEventsSubscriber,
+    EmailWorker,
+  ],
+  exports: [EmailService, EmailVerificationService],
 })
 export class EmailModule {}

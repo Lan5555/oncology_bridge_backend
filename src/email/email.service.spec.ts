@@ -1,4 +1,5 @@
 import { ConfigService } from '@nestjs/config';
+import * as bcrypt from 'bcrypt';
 import { Logger } from '@nestjs/common';
 import { DataSource, EntityManager, InsertEvent } from 'typeorm';
 import { EncryptionService } from '../encryption/encryption.service';
@@ -7,6 +8,8 @@ import type { EmailMessage } from './email.service';
 import { EmailOutbox } from './entities/email-outbox.entity';
 import { EmailWorker } from './email-worker.service';
 import { EmailEventsSubscriber } from './email-events.subscriber';
+import { EmailVerificationService } from './email-verification.service';
+import { EmailVerificationCode } from './entities/email-verification-code.entity';
 import { User } from '../users/entities/user.entity';
 import { Notification } from '../notification/entities/notification.entity';
 
@@ -193,10 +196,102 @@ describe('Brevo transactional email', () => {
     });
   });
 
+  it('limits verification attempts and lets a pending user replace and consume a code', async () => {
+    let now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    const email = 'user@example.com';
+    const password = 'test-password';
+    const user = {
+      id: 'u',
+      email: encryption.encrypt(email),
+      email_hash: encryption.hash(email),
+      email_verification_pending: true,
+      password_hash: await bcrypt.hash(password, 4),
+    };
+    let challenge: EmailVerificationCode | undefined;
+    const users = {
+      findOne: async () => user,
+      findOneBy: async () => user,
+      update: async (_id: string, changes: Partial<User>) =>
+        Object.assign(user, changes),
+    };
+    const codes = {
+      upsert: async (code: EmailVerificationCode) => {
+        challenge = code;
+      },
+      findOneBy: async () => challenge,
+      increment: async () => {
+        challenge!.failed_attempts += 1;
+      },
+      delete: async () => {
+        challenge = undefined;
+      },
+    };
+    const transactionManager = {
+      getRepository: (entity: unknown) =>
+        entity === User
+          ? users
+          : entity === EmailVerificationCode
+            ? codes
+            : { save },
+    } as unknown as EntityManager;
+    const db = {
+      getRepository: () => users,
+      transaction: (callback: (manager: EntityManager) => unknown) =>
+        callback(transactionManager),
+    } as unknown as DataSource;
+    const verification = new EmailVerificationService(db, emails, encryption);
+    const queuedCode = (index: number) => {
+      const message = JSON.parse(
+        encryption.decrypt(save.mock.calls[index][0].payload!),
+      ) as EmailMessage;
+      expect(message.to).toBe(email);
+      const code = message.text.match(/\b\d{6}\b/)?.[0];
+      expect(code).toBeDefined();
+      return code!;
+    };
+
+    await verification.issue(user as User, transactionManager);
+    const code = queuedCode(0);
+    expect(challenge?.code_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(save.mock.calls[0][0].expires_at).toEqual(challenge?.expires_at);
+    await verification.resend(email, password);
+    expect(save).toHaveBeenCalledTimes(1);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await expect(
+        verification.verify(email, code === '000000' ? '000001' : '000000'),
+      ).rejects.toThrow('Invalid or expired verification code');
+    }
+    await expect(verification.verify(email, code)).rejects.toThrow(
+      'Invalid or expired verification code',
+    );
+    now += 600_000;
+    await verification.resend(email, 'wrong-password');
+    expect(save).toHaveBeenCalledTimes(1);
+    await verification.resend(email, password);
+    const secondCode = queuedCode(1);
+    expect(challenge?.failed_attempts).toBe(0);
+    now += 600_000;
+    await expect(verification.verify(email, secondCode)).rejects.toThrow(
+      'Invalid or expired verification code',
+    );
+    await verification.resend(email, password);
+    const currentCode = queuedCode(2);
+    await expect(
+      verification.verify(email, currentCode),
+    ).resolves.toMatchObject({
+      success: true,
+      data: { emailVerified: true },
+    });
+    expect(user.email_verification_pending).toBe(false);
+    expect(challenge).toBeUndefined();
+    await expect(verification.verify(email, currentCode)).rejects.toThrow(
+      'Invalid or expired verification code',
+    );
+  });
+
   it('uses the insert transaction for registration and notifications written outside NotificationService', async () => {
-    const accountCreated = jest
-      .spyOn(emails, 'queueAccountCreated')
-      .mockResolvedValue(undefined);
+    const issue = jest.fn().mockResolvedValue(undefined);
     const notification = jest
       .spyOn(emails, 'queueNotification')
       .mockResolvedValue(undefined);
@@ -209,7 +304,9 @@ describe('Brevo transactional email', () => {
       getRepository: () => ({ findOneBy: () => Promise.resolve(user) }),
     } as unknown as EntityManager;
     const db = { subscribers: [] } as unknown as DataSource;
-    const subscriber = new EmailEventsSubscriber(db, emails, encryption);
+    const subscriber = new EmailEventsSubscriber(db, emails, encryption, {
+      issue,
+    } as unknown as EmailVerificationService);
     await subscriber.afterInsert({
       metadata: { target: User },
       entity: user,
@@ -224,11 +321,7 @@ describe('Brevo transactional email', () => {
       },
       manager: transactionManager,
     } as unknown as InsertEvent<Notification>);
-    expect(accountCreated).toHaveBeenCalledWith(
-      'user@example.com',
-      false,
-      transactionManager,
-    );
+    expect(issue).toHaveBeenCalledWith(user, transactionManager);
     expect(notification).toHaveBeenCalledWith(
       'user@example.com',
       transactionManager,

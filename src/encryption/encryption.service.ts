@@ -50,6 +50,13 @@ export class EncryptionService {
       .update(value.trim().toLowerCase())
       .digest('hex');
   }
+
+  hashEmailVerificationCode(userId: string, emailHash: string, code: string) {
+    return crypto
+      .createHmac('sha256', this.key)
+      .update(JSON.stringify(['email-verification', userId, emailHash, code]))
+      .digest();
+  }
   compareValue(content: string, hash: string): boolean {
     const val = bcrypt.compareSync(content, hash);
     return val;

@@ -9,20 +9,37 @@ import {
   ForbiddenException,
   Req,
   Ip,
+  HttpCode,
+  HttpStatus,
 } from '@nestjs/common';
 import { Request } from 'express';
 import { AuthService } from './auth.service';
-import { AuthDto } from './dto/auth.dto';
+import { AuthDto, VerifyEmailDto } from './dto/auth.dto';
 import { AuthGuard } from '../guards/auth.guard';
+import { EmailVerificationService } from '../email/email-verification.service';
 
 type RequestWithUser = Request & { user?: { id: string } };
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly emailVerification: EmailVerificationService,
+  ) {}
   @Post('/api/login')
   async login(@Body() body: AuthDto, @Ip() ip: string) {
     return this.authService.loginUser(body, ip);
+  }
+  @Post('/api/verify-email')
+  @HttpCode(HttpStatus.OK)
+  verifyEmail(@Body() body: VerifyEmailDto) {
+    return this.emailVerification.verify(body.email, body.code);
+  }
+  @Post('/api/resend-verification-code')
+  @HttpCode(HttpStatus.OK)
+  resendVerificationCode(@Body() body: AuthDto, @Ip() ip: string) {
+    this.authService.checkCredentialRateLimit(ip);
+    return this.emailVerification.resend(body.email, body.password);
   }
   @Post('/api/refresh') refresh(
     @Body() body: { token?: string; refreshToken?: string },

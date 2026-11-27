@@ -2,11 +2,11 @@
 
 ## HTML previews
 
-All default emails use a shared responsive HTML layout with inline styles, an Outlook table fallback, a hidden inbox preview, and a plain-text alternative. Reset, welcome, registration, review and notification emails have tailored content; custom messages without HTML inherit the same layout. The design uses system fonts and no external images or tracking assets.
+All default emails use a shared responsive HTML layout with inline styles, an Outlook table fallback, a hidden inbox preview, and a plain-text alternative. Verification, password reset, review and notification emails have tailored content. Custom messages without HTML inherit the same layout.
 
-To preview the actual application messages without sending email, run `npm run build`, then `node scripts/preview-emails.cjs`. Open `dist/email-previews/index.html` to view all six sample emails. Check them at desktop and mobile widths; previews use dummy data and a nonfunctional reset token. Outlook/Gmail rendering should also be smoke tested with a configured test sender before launch.
+To preview without sending email, run `npm run build`, then `node scripts/preview-emails.cjs`. Open `dist/email-previews/index.html` to view the sample emails.
 
-Apply [email-service.sql](email-service.sql) before deploying this version, including when email is disabled. The API uses `synchronize: false`.
+Apply the email outbox and verification migrations in order before deploying. The API uses `synchronize: false`. [email-service.sql](email-service.sql) · [email-verification.sql](email-verification.sql)
 
 Set these server environment variables (see [../.env.example](../.env.example)):
 
@@ -25,7 +25,7 @@ Use a verified Brevo sender and an **API key**, not an SMTP key. The service use
 
 | Event | Email |
 | --- | --- |
-| Facility registration, joining a facility, regular account creation, staff invitation | Account created / registration received, reflecting whether the account is active |
+| Facility registration, joining a facility, regular account creation, staff invitation | Six-digit email verification code valid for 10 minutes |
 | Forgot password | Reset link valid for 15 minutes |
 | Password successfully reset | Security confirmation; existing refresh sessions revoked |
 | Licence and membership decisions | The applicant's decision message, including any remaining approval requirement |
@@ -34,6 +34,19 @@ Use a verified Brevo sender and an **API key**, not an SMTP key. The service use
 Account and notification emails are captured by `EmailEventsSubscriber` for **new TypeORM entity inserts**. Editing or marking a notification as read does not send again. Raw SQL inserts bypass subscribers. Existing rows are not backfilled. Ordinary login/refresh/logout does not send email. Public research inquiries do not send automatic replies. Transfer and payment flows that do not create notifications are not automatically emailed.
 
 Registration and notification inserts enqueue through the insert event's `EntityManager`, so their existing transactions include the email. No Brevo call occurs during registration/review/notification writes. Use `EmailService.enqueue(message, manager)` in future transactional workflows; omitting `manager` uses the default connection. Use an explicit transaction when multiple writes must succeed together. `EmailModule` exports the global injectable service.
+
+## Email verification contract
+
+After a successful signup, show a six-digit code input for the account email. Facility registration sends the code to the administrator's email. The account, challenge and encrypted outbox message are committed together. Account creation requires configured email delivery. Existing accounts keep their existing sign-in eligibility.
+
+| Request | JSON body | Response |
+| --- | --- | --- |
+| `POST /auth/api/verify-email` | `{ "email": "user@example.com", "code": "012345" }` | HTTP 200 with `data.emailVerified: true` on success. HTTP 400 for invalid, expired or exhausted codes. |
+| `POST /auth/api/resend-verification-code` | `{ "email": "user@example.com", "password": "..." }` | HTTP 200 with `data.resendAfterSeconds: 60`. The acknowledgement is the same for unknown accounts, incorrect credentials, and requests within the cooldown. |
+
+Keep the code as a string to preserve leading zeroes. Each code expires after ten minutes or five incorrect attempts. Resending after the 60-second cooldown replaces the current code. Verification consumes the code and returns the user to sign-in. Facility and licence reviews still apply.
+
+If login returns `success: false` with `error.code: "EMAIL_VERIFICATION_REQUIRED"`, open the verification screen for that email. Verification is a signup requirement. Subsequent sign-ins use the existing email and password flow.
 
 ## Password recovery contract
 
@@ -56,4 +69,4 @@ FROM email_outbox GROUP BY status;
 
 Expired reset hashes and terminal outbox metadata can be removed periodically according to operational retention needs. Pending rows should be retained until processed. No automatic database purge is enabled.
 
-To smoke test after configuring a test sender, register a test account, check the welcome email, request password recovery, follow the link, reset the password, and confirm the token cannot be reused. Check the security confirmation and Brevo logs. Test review decisions with a pending applicant and cold-chain notices with a configured device. Automated tests mock Brevo; they never send live mail.
+To smoke test with a configured test sender, register a test account and check that the code reaches its inbox. Try signing in before and after verifying, and confirm that a used code fails. Automated tests mock Brevo.

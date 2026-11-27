@@ -42,6 +42,9 @@ export class User {
   })
   email_hash!: string;
 
+  @Column({ default: true })
+  email_verification_pending!: boolean;
+
   @Column({
     type: 'varchar',
     length: 64,

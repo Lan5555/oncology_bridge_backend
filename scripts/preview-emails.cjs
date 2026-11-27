@@ -37,10 +37,13 @@ async function main() {
     new Date(Date.now() + 900000),
     manager,
   );
-  currentName = 'welcome';
-  await service.queueAccountCreated('preview@example.com', true, manager);
-  currentName = 'registration-pending';
-  await service.queueAccountCreated('preview@example.com', false, manager);
+  currentName = 'email-verification';
+  await service.queueEmailVerification(
+    'preview@example.com',
+    '012345',
+    new Date(Date.now() + 600000),
+    manager,
+  );
   currentName = 'review-decision';
   await service.queueNotification(
     'preview@example.com',

@@ -91,6 +91,7 @@ describe('stock grants on session refresh', () => {
     const user = {
       id: 'seller',
       active: true,
+      email_verification_pending: true,
       role: { name: 'PHARMACIST' },
       verification_status: 'VERIFIED',
       hospital: { status: 'ACTIVE' },
@@ -133,10 +134,17 @@ describe('stock grants on session refresh', () => {
       } as unknown as UsersService,
       {} as EmailService,
     );
-    const result = await auth.loginUser({
+    const credentials = {
       email: 'seller@example.test',
       password: 'test-password',
+    };
+    expect(await auth.loginUser(credentials)).toMatchObject({
+      success: false,
+      error: { code: 'EMAIL_VERIFICATION_REQUIRED' },
     });
+    expect(jwt.signAsync).not.toHaveBeenCalled();
+    user.email_verification_pending = false;
+    const result = await auth.loginUser(credentials);
     expect(result).toMatchObject({
       success: true,
       data: { user: { permissions: ['marketplace.list'] } },

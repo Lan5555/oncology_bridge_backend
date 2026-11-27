@@ -47,7 +47,7 @@ export class AuthService {
     private readonly emails: EmailService,
   ) {}
 
-  async loginUser(userDetails: AuthDto, ip = 'unknown'): CoreResponse {
+  checkCredentialRateLimit(ip: string) {
     const now = Date.now();
     const attempts = (this.loginAttempts.get(ip) ?? []).filter(
       (at) => now - at < 15 * 60 * 1000,
@@ -59,6 +59,10 @@ export class AuthService {
       );
     attempts.push(now);
     this.loginAttempts.set(ip, attempts);
+  }
+
+  async loginUser(userDetails: AuthDto, ip = 'unknown'): CoreResponse {
+    this.checkCredentialRateLimit(ip);
     const userMail = this.encryptionService.hash(userDetails.email);
     try {
       const user = await this.userRepository.findOne({
@@ -79,6 +83,12 @@ export class AuthService {
       );
       if (!decryptPassword) {
         return ResponseHelper.Error('Invalid email or password');
+      }
+      if (user.email_verification_pending) {
+        return ResponseHelper.Error({
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+          message: 'Verify your email address before signing in.',
+        });
       }
       const isNetworkAdmin = ['ADMIN', 'SUPERADMIN'].includes(
         user.role?.name?.trim().toUpperCase() ?? '',
@@ -221,6 +231,10 @@ export class AuthService {
     });
     if (!session || session.expires_at <= new Date() || !session.user.active)
       throw new UnauthorizedException('Session expired or revoked');
+    if (session.user.email_verification_pending)
+      throw new UnauthorizedException(
+        'Verify your email address before signing in.',
+      );
     const authenticatedUser = await this.usersService.authenticatedUser(
       session.user.id,
     );

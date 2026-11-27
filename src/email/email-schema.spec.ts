@@ -74,4 +74,23 @@ describe('email migration and transaction boundaries', () => {
       0,
     );
   });
+
+  it('preserves existing sign-in eligibility and requires verification for new accounts', async () => {
+    const sql = readFileSync(
+      resolve(__dirname, '../../database/email-verification.sql'),
+      'utf8',
+    );
+    const newUserId = '00000000-0000-4000-8000-000000000002';
+    await pg.query('INSERT INTO users(id) VALUES ($1)', [userId]);
+    await pg.exec(sql);
+    await pg.query('INSERT INTO users(id) VALUES ($1)', [newUserId]);
+    await pg.exec(sql);
+    const { rows } = await pg.query(
+      'SELECT email_verification_pending FROM users ORDER BY id',
+    );
+    expect(rows).toEqual([
+      { email_verification_pending: false },
+      { email_verification_pending: true },
+    ]);
+  });
 });

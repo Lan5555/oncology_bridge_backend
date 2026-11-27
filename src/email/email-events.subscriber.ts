@@ -3,6 +3,7 @@ import { DataSource, EntitySubscriberInterface, InsertEvent } from 'typeorm';
 import { User } from '../users/entities/user.entity';
 import { Notification } from '../notification/entities/notification.entity';
 import { EmailService } from './email.service';
+import { EmailVerificationService } from './email-verification.service';
 import { EncryptionService } from '../encryption/encryption.service';
 
 // Using the event's manager puts emails in the same transaction as the action.
@@ -15,21 +16,19 @@ export class EmailEventsSubscriber
     private readonly db: DataSource,
     private readonly emails: EmailService,
     private readonly encryption: EncryptionService,
+    private readonly verification: EmailVerificationService,
   ) {
     db.subscribers.push(this);
   }
 
   async afterInsert(event: InsertEvent<User | Notification>) {
-    if (!this.emails.enabled() || !event.entity) return;
+    if (!event.entity) return;
     if (event.metadata.target === User) {
-      const user = event.entity as User;
-      if (user.email)
-        await this.emails.queueAccountCreated(
-          this.encryption.decrypt(user.email),
-          user.active,
-          event.manager,
-        );
-    } else if (event.metadata.target === Notification) {
+      await this.verification.issue(event.entity as User, event.manager);
+    } else if (
+      event.metadata.target === Notification &&
+      this.emails.enabled()
+    ) {
       const notification = event.entity as Notification;
       if (!notification.user?.id) return;
       const user = await event.manager

@@ -129,46 +129,27 @@ export class EmailService {
     );
   }
 
-  // Fixed, minimal content keeps clinical details and internal review notes in the app.
-  async queueAccountCreated(
+  async queueEmailVerification(
     to: string,
-    active: boolean,
+    code: string,
+    expiresAt: Date,
     manager: EntityManager,
   ) {
-    if (!this.enabled()) return;
+    const text = `Your OncoSourz verification code is ${code}. Enter it to verify your email address. The code expires in 10 minutes. If you did not create an account, ignore this email.`;
     return this.enqueue(
       {
         to,
-        subject: 'Welcome to OncoSourz',
-        text: active
-          ? 'Your OncoSourz account has been created. Sign in using the credentials you set or request a password reset. Never share your password.'
-          : 'Your OncoSourz registration has been received and is awaiting review. We will notify you when a decision is available.',
+        subject: 'Verify your OncoSourz email address',
+        text,
         html: renderEmailTemplate({
-          eyebrow: 'WELCOME TO THE NETWORK',
-          heading: active
-            ? 'Better care starts with connection.'
-            : 'You’re one step closer.',
-          preheader: active
-            ? 'Your OncoSourz account is ready.'
-            : 'We have received your registration. Here is what happens next.',
-          badge: active ? 'Account created' : 'Registration received',
-          text: active
-            ? 'Welcome to OncoSourz. Your account has been created, connecting you to a network built around oncology care.\n\nSign in using the credentials you set, or request a password reset to access your account.'
-            : 'Thank you for joining OncoSourz. We have received your registration and our team will review it.\n\nWe’ll email you when a decision is available. You do not need to submit another registration.',
-          ...(active
-            ? {
-                action: { label: 'Open OncoSourz', url: this.frontendUrl('/') },
-              }
-            : {}),
-          note: {
-            title: active ? 'Keep your account secure' : 'What happens next?',
-            text: active
-              ? 'Your password belongs to you. Never share it with anyone, including other members of your facility.'
-              : 'Your facility membership and professional licence may need approval before you can sign in.',
-          },
+          eyebrow: 'ACCOUNT SECURITY',
+          heading: 'Verify your email address',
+          preheader: 'Your verification code expires in 10 minutes.',
+          text,
         }),
       },
       manager,
+      expiresAt,
     );
   }
 
