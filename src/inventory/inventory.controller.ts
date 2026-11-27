@@ -63,6 +63,21 @@ export class InventoryController {
     return this.reads.list('inventory', req.user?.id, query);
   }
 
+  @Get('intake-medicines')
+  @UseGuards(InventoryManagementGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async intakeMedicines(
+    @Query() query: OperationalQueryDto,
+    @Req() req: FacilityRequest,
+  ) {
+    const { id, facilityId } = req.user!;
+    const result = await this.reads.list('medicines', id, {
+      ...query,
+      facilityId,
+    });
+    return { ...result, data: { ...result.data, facilityId } };
+  }
+
   @Get(':id') findOne(@Param('id') id: string, @Req() req: FacilityRequest) {
     return this.inventoryService.findOne(id, req.user?.facilityId);
   }

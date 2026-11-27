@@ -18,6 +18,7 @@ import { OperationalReadGuard } from '../guards/operational-read.guard';
 import { InventoryManagementGuard } from '../guards/inventory-management.guard';
 import { MedicineCatalogGuard } from '../guards/medicine-catalog.guard';
 import { StockAccessService } from '../guards/stock-access.service';
+import { InventoryAccessGrant } from '../guards/entities/inventory-access-grant.entity';
 import { NetResponseFilter } from '../helpers/net-response.filter';
 import { User } from '../users/entities/user.entity';
 import { RolePermission } from '../role/entities/role-permission.entity';
@@ -279,10 +280,13 @@ describe('operational reads with real JWTs and PostgreSQL queries', () => {
         };
       if (entity === VerificationApplication)
         return { findOne: () => Promise.resolve({ status: 'VERIFIED' }) };
+      if (entity === InventoryAccessGrant)
+        return { existsBy: () => Promise.resolve(false) };
       throw new Error('Unexpected repository');
     };
     const db = {
       getRepository,
+      manager: { getRepository },
       transaction: (
         _isolation: string,
         callback: (manager: unknown) => unknown,
@@ -323,6 +327,7 @@ describe('operational reads with real JWTs and PostgreSQL queries', () => {
         OperationalReadGuard,
         MedicineCatalogGuard,
         InventoryManagementGuard,
+        StockAccessService,
         InvoiceAuthGuard,
         { provide: DataSource, useValue: db },
         ...[
@@ -335,7 +340,6 @@ describe('operational reads with real JWTs and PostgreSQL queries', () => {
           Gs1ImageDecoderService,
           StorageUnitsService,
           ResearchInquiriesService,
-          StockAccessService,
         ].map((provide) => ({ provide, useValue: {} })),
       ],
     }).compile();
@@ -749,6 +753,32 @@ describe('operational reads with real JWTs and PostgreSQL queries', () => {
       });
     } finally {
       await sql('UPDATE inventory SET quantity=10 WHERE id=$1', [id(31)]);
+    }
+  });
+  it('scopes the Super Admin intake picker to the authenticated stock facility', async () => {
+    const http = request(app.getHttpServer() as import('node:http').Server);
+    const path = `/api/inventory/intake-medicines?facilityId=${id(2)}`;
+    await http
+      .get(path)
+      .set('Authorization', `Bearer ${superToken}`)
+      .expect(403);
+    await sql(
+      "INSERT INTO role_permissions(role_id,permission) VALUES (2,'inventory.manage')",
+    );
+    try {
+      const response = await http
+        .get(path)
+        .set('Authorization', `Bearer ${superToken}`)
+        .expect(200);
+      expect(jsonAt(response.body, 'data')).toMatchObject({
+        facilityId: id(1),
+        total: 1,
+        items: [{ id: id(21) }],
+      });
+    } finally {
+      await sql(
+        "DELETE FROM role_permissions WHERE role_id=2 AND permission='inventory.manage'",
+      );
     }
   });
   it('caps catalogue page size and returns selectable fields and actual pagination metadata', async () => {
