@@ -34,7 +34,7 @@ const MEDICINE =
   "jsonb_build_object('id',m.id,'generic_name',m.generic_name,'brand_name',m.brand_name,'strength',m.strength,'gtin',m.gtin,'storage_temperature',m.storage_temperature,'active',(m.deleted_at IS NULL),'deleted_at',m.deleted_at)";
 // Shared by catalogue reads and manual intake authorization.
 export const catalogueMedicineScope = (p: string) =>
-  `(m.catalog_facility_id=${p} OR EXISTS(SELECT 1 FROM inventory owned WHERE owned.medicine_id=m.id AND owned.hospital_id=${p}))`;
+  `(m.catalog_facility_id IS NULL OR m.catalog_facility_id=${p} OR EXISTS(SELECT 1 FROM inventory owned WHERE owned.medicine_id=m.id AND owned.hospital_id=${p}))`;
 const INVENTORY_FROM =
   'inventory i LEFT JOIN medicines m ON m.id=i.medicine_id JOIN hospitals h ON h.id=i.hospital_id';
 const INVENTORY: ReadDefinition = {

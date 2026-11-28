@@ -369,6 +369,23 @@ describe('manual intake with persisted PostgreSQL catalogue links', () => {
       ).rejects.toMatchObject({ status: 403 });
     },
   );
+  it('lists a shared medicine for the first batch and still excludes deleted shared medicines', async () => {
+    await pg.query(
+      'UPDATE medicines SET catalog_facility_id=NULL WHERE id IN ($1,$2)',
+      [id(4), id(6)],
+    );
+    const visible = await reads.list('medicines', id(9), {
+      page: 1,
+      limit: 100,
+      withinDays: 60,
+    });
+    expect(visible.data?.items.map((row) => row.id)).toEqual([id(3), id(4)]);
+    await expect(service.create({ ...dto(), medicineId: id(4) }, id(9)))
+      .resolves.toMatchObject({ data: { medicine_id: id(4) } });
+    await expect(
+      service.create({ ...dto(), medicineId: id(6) }, id(9)),
+    ).rejects.toMatchObject({ status: 404 });
+  });
   it('uses the same catalogue policy for intake and paginated dropdown reads', async () => {
     const query = { page: 1, limit: 1, withinDays: 60 };
     const first = await reads.list('medicines', id(9), query);
