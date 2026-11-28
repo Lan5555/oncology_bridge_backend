@@ -8,7 +8,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, IsNull, Repository } from 'typeorm';
 import { VerificationApplication } from './entities/verification-application.entity';
 import { User } from '../users/entities/user.entity';
 import { Hospital, FacilityStatus } from '../hospital/entities/hospital.entity';
@@ -295,6 +295,7 @@ export class VerificationApplicationsService {
         .findOneBy({ user_id: user.id });
       if (
         user.active ||
+        facility.deleted_at ||
         !['PENDING', 'MANUAL_REVIEW'].includes(user.verification_status) ||
         (membership
           ? facility.status !== FacilityStatus.ACTIVE
@@ -309,11 +310,25 @@ export class VerificationApplicationsService {
       row.reviewed_at = reviewedAt;
       row.reason = note ?? null;
       user.verification_status = decision;
-      if (!membership && !existingFacility)
-        facility.status =
+      if (!membership && !existingFacility) {
+        const status =
           decision === 'VERIFIED'
             ? FacilityStatus.ACTIVE
             : FacilityStatus.REJECTED;
+        const result = await manager
+          .getRepository(Hospital)
+          .update(
+            {
+              id: facility.id,
+              status: FacilityStatus.PENDING,
+              deleted_at: IsNull(),
+            },
+            { status },
+          );
+        if (result.affected !== 1)
+          throw new ConflictException('Facility status changed during review');
+        facility.status = status;
+      }
       user.active =
         decision === 'VERIFIED' &&
         (!membership || membership.status === 'APPROVED') &&

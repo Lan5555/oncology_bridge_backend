@@ -226,3 +226,5 @@ The API uses `synchronize: false`. Apply [database/gs1-scanner.sql](database/gs1
 ## Facility registration and admin portal database change
 
 After applying the base schema (including `verification_applications`, `audit_logs`, and `role_permissions`), apply [database/facility-registration.sql](database/facility-registration.sql) to add registration verification fields, facility soft-delete/IP metadata, review timestamps, structured audit metadata, the least-privilege `FACILITY_ADMIN` role, and initial permission grants for deployed `ADMIN`/`SUPERADMIN` roles. `synchronize` is disabled, so the migration is required before deploying these routes.
+
+After deploying the facility approval fix, run [database/repair-approved-facility-registrations.sql](database/repair-approved-facility-registrations.sql) to activate facilities still marked pending after their founding administrator was verified. The script returns the IDs it updates and can be rerun safely.
