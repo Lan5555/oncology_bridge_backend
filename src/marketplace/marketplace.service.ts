@@ -27,6 +27,7 @@ import {
   CheckoutDto,
   CreateListingDto,
   ListingQueryDto,
+  UpdateListingDto,
 } from './marketplace.dto';
 import {
   CloudinaryImagesService,
@@ -52,6 +53,37 @@ const BALANCE = `LEFT JOIN LATERAL (SELECT
  FROM marketplace_orders o WHERE o.inventory_item_id=i.id) b ON true`;
 const AVAILABLE =
   'GREATEST(0,LEAST(i.quantity-b.reserved,l.quantity-b.consumed-b.reserved))';
+
+type SellerListingRow = ListingRow & {
+  status: string;
+  stock_quantity: number;
+  reserved: number;
+  consumed: number;
+  stock_eligible: boolean;
+};
+
+const SELLER_LISTING_FIELDS = `l.*,m.generic_name,m.brand_name,m.strength,m.prescription_required clinical_rx,
+ i.batch_number,to_char(i.expiry_date,'YYYY-MM-DD') expires_on,i.quantity stock_quantity,
+ b.reserved,b.consumed,${AVAILABLE} available,
+ (i.status='AVAILABLE' AND i.expiry_date>CURRENT_DATE AND m.deleted_at IS NULL AND i.selling_unit=l.unit) stock_eligible,
+ COALESCE((SELECT jsonb_agg(jsonb_build_object('id',p.id,'url',p.url,'alt',p.alt) ORDER BY p.position)
+ FROM marketplace_listing_images p WHERE p.listing_id=l.id),'[]'::jsonb) images`;
+
+function listingRevision(row: SellerListingRow): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        row.category,
+        row.price_kobo,
+        row.quantity,
+        row.description,
+        row.prescription_required,
+        row.status,
+        row.images.map((photo) => photo.id),
+      ]),
+    )
+    .digest('hex');
+}
 
 export function priceToKobo(value: string): number {
   if (!/^(?:0|[1-9]\d{0,10})(?:\.\d{1,2})?$/.test(value))
@@ -222,6 +254,246 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
         limit: query.limit ?? 12,
       });
     });
+  }
+
+  async sellerListings(actorId: string, query: ListingQueryDto) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 12;
+    return this.db.transaction('REPEATABLE READ', async (manager) => {
+      const actor = await this.actor(manager, actorId, true);
+      const [count] = await manager.query<{ total: number }[]>(
+        'SELECT count(*)::int total FROM marketplace_listings WHERE facility_id=$1',
+        [actor.hospital_id],
+      );
+      const rows = await manager.query<SellerListingRow[]>(
+        `SELECT ${SELLER_LISTING_FIELDS} ${FROM_LISTING} ${BALANCE}
+          WHERE l.facility_id=$1 AND i.hospital_id=l.facility_id
+          ORDER BY l.created_at DESC,l.id LIMIT $2 OFFSET $3`,
+        [actor.hospital_id, limit, (page - 1) * limit],
+      );
+      return ResponseHelper.Success('Listings loaded.', {
+        items: rows.map((row) => ({
+          id: row.id,
+          inventoryItemId: row.inventory_item_id,
+          name: [row.generic_name, row.brand_name, row.strength]
+            .filter(Boolean)
+            .join(' ? '),
+          batchNumber: row.batch_number,
+          expiresOn: row.expires_on,
+          category: row.category,
+          description: row.description,
+          unit: row.unit,
+          storage: row.storage,
+          prescriptionRequired: row.prescription_required || row.clinical_rx,
+          clinicalPrescriptionRequired: row.clinical_rx,
+          unitPriceNaira: Number(row.price_kobo) / 100,
+          availableQuantity: Number(row.available),
+          maxAvailableQuantity: Math.max(0, row.stock_quantity - row.reserved),
+          status: row.status,
+          canEdit: row.status === 'PUBLISHED' && row.stock_eligible,
+          revision: listingRevision(row),
+          images: row.images,
+        })),
+        page,
+        limit,
+        total: count.total,
+      });
+    });
+  }
+
+  private async editableListing(
+    manager: EntityManager,
+    actorId: string,
+    listingId: string,
+    dto: UpdateListingDto,
+    category: string,
+  ) {
+    await this.lock(manager);
+    const actor = await this.actor(manager, actorId, true);
+    const [row] = await manager.query<SellerListingRow[]>(
+      `SELECT ${SELLER_LISTING_FIELDS} ${FROM_LISTING} ${BALANCE}
+      WHERE l.id=$1 AND l.facility_id=$2 AND i.hospital_id=l.facility_id FOR UPDATE OF i,l`,
+      [listingId, actor.hospital_id],
+    );
+    if (!row)
+      this.fail(
+        404,
+        'LISTING_NOT_FOUND',
+        'Listing not found at your facility.',
+      );
+    if (row.status !== 'PUBLISHED' || !row.stock_eligible)
+      this.fail(
+        409,
+        'STOCK_UNAVAILABLE',
+        'This listing or its batch is no longer eligible for editing.',
+      );
+    if (listingRevision(row) !== dto.revision)
+      this.fail(
+        409,
+        'LISTING_CHANGED',
+        'This listing changed. Reopen it to see the latest details before saving.',
+      );
+    if (category !== row.category)
+      await managedValue(manager, 'marketplace', category);
+    const available =
+      dto.availableQuantity === undefined
+        ? undefined
+        : Number(dto.availableQuantity);
+    if (
+      available !== undefined &&
+      (!Number.isSafeInteger(available) ||
+        available < 1 ||
+        available > row.stock_quantity - row.reserved ||
+        available + row.reserved + row.consumed > 2147483647)
+    )
+      this.fail(
+        409,
+        'STOCK_UNAVAILABLE',
+        'The quantity for sale exceeds the stock available to new buyers.',
+      );
+    return {
+      row,
+      quantity:
+        available === undefined
+          ? row.quantity
+          : available + row.reserved + row.consumed,
+    };
+  }
+
+  async updateListing(
+    actorId: string,
+    listingId: string,
+    dto: UpdateListingDto,
+    files: ListingUpload[],
+    ip: string,
+  ) {
+    const category = businessLabel(dto.category, 'category', 100);
+    const price = priceToKobo(dto.unitPriceNaira);
+    const description = dto.description.trim();
+    if (!description)
+      this.fail(
+        422,
+        'INVALID_LISTING',
+        'A product and pack description is required.',
+      );
+    let order: unknown;
+    try {
+      order = JSON.parse(dto.photoOrder);
+    } catch {
+      this.fail(422, 'INVALID_IMAGE', 'Invalid photo selection.');
+    }
+    if (
+      !Array.isArray(order) ||
+      order.length < 1 ||
+      order.length > 5 ||
+      new Set(order).size !== order.length ||
+      !order.every((entry) => typeof entry === 'string')
+    )
+      this.fail(
+        422,
+        'INVALID_IMAGE',
+        'Keep or add between 1 and 5 product photos.',
+      );
+    const photoOrder = order as string[];
+    const uploadedKeys = files.map((_, index) => 'new:' + index);
+    await this.db.transaction(async (manager) => {
+      const { row } = await this.editableListing(
+        manager,
+        actorId,
+        listingId,
+        dto,
+        category,
+      );
+      if (
+        photoOrder.some(
+          (id) =>
+            !uploadedKeys.includes(id) &&
+            !row.images.some((image) => image.id === id),
+        ) ||
+        uploadedKeys.some((key) => !photoOrder.includes(key))
+      )
+        this.fail(
+          422,
+          'INVALID_IMAGE',
+          'Choose only photos from this listing or select files to upload.',
+        );
+    });
+    const uploads = files.length ? await this.images.upload(files) : [];
+    try {
+      return await this.db.transaction(async (manager) => {
+        const { row, quantity } = await this.editableListing(
+          manager,
+          actorId,
+          listingId,
+          dto,
+          category,
+        );
+        const prescription =
+          row.clinical_rx || dto.prescriptionRequired === 'true';
+        await manager.query(
+          'UPDATE marketplace_listings SET category=$2,price_kobo=$3,quantity=$4,description=$5,prescription_required=$6 WHERE id=$1',
+          [listingId, category, price, quantity, description, prescription],
+        );
+        if (
+          uploads.length ||
+          photoOrder.length !== row.images.length ||
+          row.images.some((image, index) => image.id !== photoOrder[index])
+        ) {
+          const removed = row.images
+            .filter((image) => !photoOrder.includes(image.id))
+            .map((image) => image.id);
+          if (removed.length) {
+            await manager.query(
+              'DELETE FROM marketplace_listing_images WHERE listing_id=$1 AND id=ANY($2::uuid[])',
+              [listingId, removed],
+            );
+            await manager.query(
+              "UPDATE marketplace_image_uploads SET state='PENDING',cleanup_after=now() WHERE id=ANY($1::uuid[])",
+              [removed],
+            );
+          }
+          // Temporary positions avoid conflicts when the cover and gallery are reordered.
+          await manager.query(
+            'UPDATE marketplace_listing_images SET position=-position-1 WHERE listing_id=$1',
+            [listingId],
+          );
+          for (const [position, id] of photoOrder.entries()) {
+            const photo = uploads[uploadedKeys.indexOf(id)];
+            if (photo)
+              await this.attachImage(manager, listingId, {
+                ...photo,
+                position,
+              });
+            else
+              await manager.query(
+                'UPDATE marketplace_listing_images SET position=$3 WHERE listing_id=$1 AND id=$2',
+                [listingId, id, position],
+              );
+          }
+        }
+        await manager.query(
+          "INSERT INTO audit_logs(user_id,action,description,ip_address,object_type,object_id) VALUES ($1,'MARKETPLACE_LISTING_UPDATED',$2,$3,'MARKETPLACE_LISTING',$4)",
+          [
+            actorId,
+            JSON.stringify({
+              listingId,
+              previousPriceKobo: Number(row.price_kobo),
+              priceKobo: price,
+              previousQuantity: row.quantity,
+              quantity,
+            }),
+            ip || 'unknown',
+            listingId,
+          ],
+        );
+        return ResponseHelper.Success('Listing updated.', {
+          listing: { id: listingId, status: row.status },
+        });
+      });
+    } catch (error) {
+      await this.images.cleanup(uploads.map((photo) => photo.storageKey));
+      throw error;
+    }
   }
 
   private async validateBatch(
@@ -464,6 +736,9 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
             dto.prescriptionId?.toLowerCase() ?? null,
             // Preserve hashes for existing Paystack orders.
             ...(provider === 'FLUTTERWAVE' ? [provider] : []),
+            ...(dto.expectedUnitPriceKobo === undefined
+              ? []
+              : [dto.expectedUnitPriceKobo]),
           ]),
         )
         .digest('hex');
@@ -495,6 +770,15 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
           409,
           'STOCK_UNAVAILABLE',
           'The requested stock is no longer available.',
+        );
+      if (
+        dto.expectedUnitPriceKobo !== undefined &&
+        dto.expectedUnitPriceKobo !== Number(row.price_kobo)
+      )
+        this.fail(
+          409,
+          'LISTING_PRICE_CHANGED',
+          'The listing price changed. Review the new price before paying.',
         );
       if (row.prescription_required || row.clinical_rx || dto.prescriptionId)
         await this.prescription(

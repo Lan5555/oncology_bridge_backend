@@ -4,6 +4,10 @@ import {
   Get,
   Headers,
   HttpCode,
+  Ip,
+  Param,
+  ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   Req,
@@ -20,9 +24,20 @@ import {
   CheckoutDto,
   CreateListingDto,
   ListingQueryDto,
+  UpdateListingDto,
 } from './marketplace.dto';
 import type { ListingUpload } from './cloudinary-images.service';
 
+const ListingPhotos = () =>
+  FilesInterceptor('images', 5, {
+    limits: {
+      files: 5,
+      fileSize: 5 * 1024 * 1024,
+      fields: 8,
+      fieldSize: 8192,
+      parts: 13,
+    },
+  });
 type MarketplaceRequest = Request & { user: { id: string } };
 @Controller('api/marketplace')
 @UseGuards(AuthGuard)
@@ -35,17 +50,7 @@ export class MarketplaceController {
     return this.service.browse(req.user.id, query);
   }
   @Post('listings')
-  @UseInterceptors(
-    FilesInterceptor('images', 5, {
-      limits: {
-        files: 5,
-        fileSize: 5 * 1024 * 1024,
-        fields: 8,
-        fieldSize: 8192,
-        parts: 13,
-      },
-    }),
-  )
+  @UseInterceptors(ListingPhotos())
   create(
     @Req() req: MarketplaceRequest,
     @Body() body: CreateListingDto,
@@ -53,6 +58,23 @@ export class MarketplaceController {
   ) {
     return this.service.createListing(req.user.id, body, images);
   }
+  @Get('listings/mine')
+  mine(@Req() req: MarketplaceRequest, @Query() query: ListingQueryDto) {
+    return this.service.sellerListings(req.user.id, query);
+  }
+
+  @Patch('listings/:id')
+  @UseInterceptors(ListingPhotos())
+  update(
+    @Req() req: MarketplaceRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: UpdateListingDto,
+    @UploadedFiles() images: ListingUpload[],
+    @Ip() ip: string,
+  ) {
+    return this.service.updateListing(req.user.id, id, body, images ?? [], ip);
+  }
+
   @Post('checkout')
   @HttpCode(200)
   checkout(

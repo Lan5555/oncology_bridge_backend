@@ -44,6 +44,7 @@ import {
   CheckoutDto,
   CreateListingDto,
   ListingQueryDto,
+  UpdateListingDto,
 } from './marketplace.dto';
 
 jest.setTimeout(60000);
@@ -379,6 +380,132 @@ describe('marketplace PostgreSQL behavior', () => {
       );
     }
   }
+
+  async function editDraft() {
+    const own = await service.sellerListings(seller, new ListingQueryDto());
+    const row = own.data!.items[0];
+    const dto: UpdateListingDto = {
+      category: row.category,
+      unitPriceNaira: '2000.00',
+      description: 'Updated pack details',
+      prescriptionRequired: 'false',
+      revision: row.revision,
+      photoOrder: JSON.stringify(row.images.map((image) => image.id)),
+    };
+    return { row, dto };
+  }
+
+  it('edits facility listings and protects reserved stock, stale drafts and existing checkout prices', async () => {
+    const id = await listing();
+    const key = randomUUID();
+    await checkout(id, 2, key, { expectedUnitPriceKobo: 125025 });
+    const { row, dto } = await editDraft();
+    expect(row).toMatchObject({
+      id,
+      availableQuantity: 8,
+      maxAvailableQuantity: 8,
+      canEdit: true,
+    });
+    await expect(
+      service.sellerListings(buyer, new ListingQueryDto()),
+    ).rejects.toMatchObject({ status: 403 });
+    await query(
+      "UPDATE users SET account_type='PHARMACY_STORE',role_id=1 WHERE id=$1",
+      [other],
+    );
+    expect(
+      (await service.sellerListings(other, new ListingQueryDto())).data?.items,
+    ).toEqual([]);
+    await expect(
+      service.updateListing(other, id, dto, [], 'test'),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      service.updateListing(
+        seller,
+        id,
+        { ...dto, availableQuantity: '9' },
+        [],
+        'test',
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+    await service.updateListing(
+      seller,
+      id,
+      { ...dto, availableQuantity: '5' },
+      [],
+      'test',
+    );
+    const buyerView = await service.browse(buyer, new ListingQueryDto());
+    expect(buyerView.data?.items[0]).toMatchObject({
+      id,
+      availableQuantity: 5,
+      unitPriceNaira: 2000,
+      description: 'Updated pack details',
+    });
+    await expect(
+      service.updateListing(seller, id, dto, [], 'test'),
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      checkout(id, 1, randomUUID(), { expectedUnitPriceKobo: 125025 }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'LISTING_PRICE_CHANGED' },
+    });
+    await checkout(id, 2, key, { expectedUnitPriceKobo: 125025 });
+    expect(
+      await query(
+        'SELECT quantity,unit_price_kobo,reservation_state FROM marketplace_orders',
+      ),
+    ).toEqual([
+      {
+        quantity: 2,
+        unit_price_kobo: 125025,
+        reservation_state: 'RESERVED',
+      },
+    ]);
+  });
+
+  it('keeps or rearranges existing photos and queues removed photos for cleanup', async () => {
+    const id = await listing();
+    const { row, dto } = await editDraft();
+    const original = row.images[0].id;
+    const file = {
+      buffer: Buffer.from('mock'),
+      size: 4,
+      mimetype: 'image/png',
+    };
+    await expect(
+      service.updateListing(
+        seller,
+        id,
+        { ...dto, photoOrder: JSON.stringify([randomUUID()]) },
+        [],
+        'test',
+      ),
+    ).rejects.toMatchObject({ status: 422 });
+    await service.updateListing(
+      seller,
+      id,
+      { ...dto, photoOrder: JSON.stringify(['new:0', original]) },
+      [file],
+      'test',
+    );
+    const next = await editDraft();
+    expect(next.row.images[1].id).toBe(original);
+    await service.updateListing(
+      seller,
+      id,
+      { ...next.dto, photoOrder: JSON.stringify([next.row.images[0].id]) },
+      [],
+      'test',
+    );
+    expect((await editDraft()).row.images).toHaveLength(1);
+    expect(
+      await query('SELECT state FROM marketplace_image_uploads WHERE id=$1', [
+        original,
+      ]),
+    ).toEqual([{ state: 'PENDING' }]);
+  });
 
   async function admin(manage = true) {
     await query("INSERT INTO roles VALUES (3,'ADMIN')");
