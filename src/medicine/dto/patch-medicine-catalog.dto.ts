@@ -1,6 +1,17 @@
-import { IsOptional, IsString, Length, Matches } from 'class-validator';
+import {
+  IsBoolean,
+  IsOptional,
+  IsString,
+  Length,
+  Matches,
+  ValidateIf,
+} from 'class-validator';
 
 export class PatchMedicineCatalogDto {
+  @ValidateIf((_object: unknown, value: unknown) => value !== undefined)
+  @IsBoolean()
+  prescription_required?: boolean;
+
   @IsOptional() @IsString() @Length(1, 240) generic_name?: string;
   @IsOptional() @IsString() @Length(1, 240) brand?: string;
   @IsOptional() @IsString() @Length(1, 120) strength?: string;

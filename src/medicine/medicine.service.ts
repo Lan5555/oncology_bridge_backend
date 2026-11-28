@@ -11,6 +11,7 @@ import { EntityManager, In, Not, Repository } from 'typeorm';
 import { Inventory } from '../inventory/entities/inventory.entity';
 import { Medicine } from './entities/medicine.entity';
 import { CreateMedicineDto } from './dto/create-medicine.dto';
+import { PatchMedicineCatalogDto } from './dto/patch-medicine-catalog.dto';
 import { BulkCreateMedicinesDto } from './dto/bulk-create-medicines.dto';
 import { ResponseHelper } from '../helpers/response-helper';
 import { DataSource } from 'typeorm';
@@ -161,12 +162,7 @@ export class MedicineService {
   }
   async update(
     id: string,
-    dto: {
-      generic_name?: string;
-      brand?: string;
-      strength?: string;
-      gtin?: string;
-    },
+    dto: PatchMedicineCatalogDto,
     actorId: string,
     ip: string,
   ) {
@@ -187,6 +183,19 @@ export class MedicineService {
         'medicine.update',
         manager,
       );
+      if (dto.prescription_required !== undefined) {
+        if (actor.facilityId !== null)
+          throw new ForbiddenException(
+            'Only authorized network administrators can change the prescription requirement.',
+          );
+        if (typeof dto.prescription_required !== 'boolean')
+          throw new BadRequestException(
+            'Choose whether a prescription is required.',
+          );
+        await manager.query(
+          "SELECT pg_advisory_xact_lock(hashtext('oncology-marketplace-stock'))",
+        );
+      }
       const row = await medicines.findOne({
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -205,11 +214,22 @@ export class MedicineService {
       if (dto.brand !== undefined) row.brand_name = dto.brand.trim();
       if (dto.strength !== undefined) row.strength = dto.strength.trim();
       if (dto.gtin !== undefined) row.gtin = dto.gtin;
+      const previousRequirement = row.prescription_required;
+      if (dto.prescription_required !== undefined)
+        row.prescription_required = dto.prescription_required;
       const saved = await medicines.save(row);
+      const requirementAudit =
+        dto.prescription_required === undefined
+          ? ''
+          : ' (prescription required: ' +
+            String(previousRequirement) +
+            ' to ' +
+            String(saved.prescription_required) +
+            ')';
       await manager.getRepository(AuditLog).save({
         user: { id: actorId } as User,
         action: 'MEDICINE_UPDATED',
-        description: `Medicine ${id} updated; fields: ${Object.keys(dto).join(', ')}`,
+        description: `Medicine ${id} updated; fields: ${Object.keys(dto).join(', ')}${requirementAudit}`,
         ip_address: ip || 'unknown',
         event_key: null,
         object_type: 'medicine',

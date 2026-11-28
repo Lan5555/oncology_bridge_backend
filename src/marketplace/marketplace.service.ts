@@ -78,6 +78,7 @@ function listingRevision(row: SellerListingRow): string {
         row.quantity,
         row.description,
         row.prescription_required,
+        row.clinical_rx,
         row.status,
         row.images.map((photo) => photo.id),
       ]),

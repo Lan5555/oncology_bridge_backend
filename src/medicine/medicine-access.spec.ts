@@ -17,11 +17,14 @@ describe('facility catalogue ownership', () => {
     create: jest.Mock;
   };
   let foreignStock: boolean;
+  let catalogueActor: jest.Mock;
+  let auditSave: jest.Mock;
   beforeEach(() => {
     medicine = {
       id: 'drug',
       catalog_facility_id: 'facility-a',
       generic_name: 'Old name',
+      prescription_required: true,
     } as Medicine;
     repo = {
       findOne: jest.fn(() => Promise.resolve(medicine)),
@@ -30,6 +33,7 @@ describe('facility catalogue ownership', () => {
       create: jest.fn((row: unknown) => row),
     };
     foreignStock = false;
+    auditSave = jest.fn();
     const manager = {
       createQueryBuilder: () =>
         transactionQueryBuilder(() => Promise.resolve([])),
@@ -39,14 +43,15 @@ describe('facility catalogue ownership', () => {
           ? repo
           : entity === Inventory
             ? { exists: () => Promise.resolve(foreignStock) }
-            : { save: jest.fn() },
+            : { save: auditSave },
     };
     const db = {
       transaction: (callback: (value: typeof manager) => Promise<unknown>) =>
         callback(manager),
     } as unknown as DataSource;
+    catalogueActor = jest.fn().mockResolvedValue(actor);
     service = new MedicineService(repo as unknown as Repository<Medicine>, db, {
-      catalogueActor: jest.fn().mockResolvedValue(actor),
+      catalogueActor,
     } as unknown as StockAccessService);
   });
   it('derives ownership for new catalogue records from the actor', async () => {
@@ -87,6 +92,41 @@ describe('facility catalogue ownership', () => {
     );
     await service.remove('drug', 'staff', 'ip');
     expect(repo.softDelete).toHaveBeenCalledWith({ id: 'drug' });
+  });
+  it('rejects classification changes by facility catalogue editors', async () => {
+    await expect(
+      service.update('drug', { prescription_required: false }, 'staff', 'ip'),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(repo.save).not.toHaveBeenCalled();
+  });
+  it('lets authorized network admins change and audit the reviewed requirement', async () => {
+    catalogueActor.mockResolvedValue({
+      user: { id: 'admin' },
+      facilityId: null,
+    });
+    const updated = await service.update(
+      'drug',
+      { prescription_required: false },
+      'admin',
+      'ip',
+    );
+    expect(updated.data?.prescription_required).toBe(false);
+    expect(catalogueActor).toHaveBeenCalledWith(
+      'admin',
+      'medicine.update',
+      matchers.any(Object),
+    );
+    expect(auditSave).toHaveBeenCalledWith(
+      matchers.objectContaining({
+        action: 'MEDICINE_UPDATED',
+        description: matchers.stringContaining(
+          'prescription required: true to false',
+        ),
+      }),
+    );
+    await expect(
+      service.update('drug', { prescription_required: true }, 'admin', 'ip'),
+    ).resolves.toMatchObject({ data: { prescription_required: true } });
   });
   it('protects other facilities after a facility-owned catalogue entry becomes shared', async () => {
     foreignStock = true;
