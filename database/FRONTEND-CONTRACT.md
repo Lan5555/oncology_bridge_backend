@@ -8,6 +8,10 @@ Apply `frontend-contract.sql` after `redistribution-selection.sql`, `business-va
 
 Operators provision reviewed rows in `form_options(context,value,label,active,position)` through the normal database change process. Values are identifiers accepted by the existing fields, not frontend labels to translate. There are no sample insurers, category seeds, currency defaults, or automatic options inferred from historical records. Keep values trimmed and NFC-normalized; currency values must be uppercase ISO 4217 codes supported by Node's ICU data. Category identifiers are limited to 100 characters, insurer identifiers to 120. Set `active=false` to withdraw a choice; existing records are preserved. Empty groups are valid and require configuration before the corresponding required choice can be submitted.
 
+### Managing Marketplace categories
+
+In the admin portal, open **Medicines & stock ? Medicines ? Marketplace categories**. Access requires an active network admin with `admin.access` and `medicine.update`. The page lists all categories, including inactive ones, and allows adding, renaming, reordering, and changing availability. Category changes are audited. Renaming changes the display label while keeping the saved identifier. Inactive categories disappear from new listing forms. Existing listings retain their saved category.
+
 ### Adding an insurer or payment method
 
 If the frontend displays **No choices were returned for this field**, check the database used by the running API. The **Insurer / payment method** field reads active rows with `context='prescription'`; it is returned under `data.options.insurers`. There is no separate `payment_methods` context. Applying the migration alone does not add choices.

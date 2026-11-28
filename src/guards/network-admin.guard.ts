@@ -77,6 +77,8 @@ export class NetworkAdminGuard implements CanActivate {
 
   private requiredPermission(method: string, path: string): string {
     const p = path.toLowerCase();
+    if (/^\/admin\/api\/marketplace-categories\/?$/.test(p))
+      return 'medicine.update';
     if (
       p === '/admin/api/prescriptions' ||
       p.startsWith('/admin/api/prescriptions/')

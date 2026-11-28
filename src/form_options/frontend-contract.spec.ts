@@ -17,7 +17,10 @@ import { resolve } from 'node:path';
 import { Workbook } from 'exceljs';
 import { pgliteDataSource } from '../../test/pglite-data-source';
 import { FormOptionsService } from './form-options.service';
-import { FormOptionsController } from './form-options.module';
+import {
+  AdminMarketplaceCategoriesController,
+  FormOptionsController,
+} from './form-options.module';
 import { StockAccessService } from '../guards/stock-access.service';
 import { AuthGuard } from '../guards/auth.guard';
 import { OperationalReadGuard } from '../guards/operational-read.guard';
@@ -244,6 +247,7 @@ describe('frontend contract with JWT sessions and PostgreSQL records', () => {
       imports: [JwtModule.register({ secret: 'frontend-contract-test' })],
       controllers: [
         FormOptionsController,
+        AdminMarketplaceCategoriesController,
         PrescriptionsController,
         PrescriptionReviewController,
         ReportsController,
@@ -328,6 +332,68 @@ describe('frontend contract with JWT sessions and PostgreSQL records', () => {
     });
     await get('/api/form-options').expect(422);
   });
+
+  it('lets authorized admins create, edit and retire categories without changing their saved value', async () => {
+    const route = '/admin/api/marketplace-categories';
+    await get(route, 13).expect(403);
+    await sql(
+      "INSERT INTO role_permissions(role_id,permission) VALUES (3,'medicine.update')",
+    );
+    await post(route, { label: 'Biologics', position: 10 }).expect(403);
+    await post(route, { label: '   ', position: 10 }, 13).expect(422);
+    const create = await post(
+      route,
+      { label: 'Biologics', position: 10 },
+      13,
+    ).expect(201);
+    expect(jsonAt(create.body, 'data')).toMatchObject({
+      value: 'Biologics',
+      label: 'Biologics',
+      active: true,
+    });
+    await post(route, { label: 'Biologics', position: 10 }, 13).expect(409);
+    const update = (active: boolean) =>
+      request(app.getHttpServer())
+        .patch(route)
+        .set('Authorization', token(13))
+        .send({
+          value: 'Biologics',
+          label: 'Biologic medicines',
+          position: 5,
+          active,
+        });
+    await update(false).expect(200);
+    const adminList = await get(route, 13).expect(200);
+    expect(jsonAt(adminList.body, 'data', 'items')).toContainEqual(
+      matchers.objectContaining({
+        value: 'Biologics',
+        label: 'Biologic medicines',
+        active: false,
+        position: 5,
+      }),
+    );
+    const categories = async () =>
+      jsonAt(
+        (await get('/api/form-options?context=marketplace').expect(200)).body,
+        'data',
+        'options',
+        'categories',
+      );
+    expect(await categories()).not.toContainEqual(
+      matchers.objectContaining({ value: 'Biologics' }),
+    );
+    await update(true).expect(200);
+    expect(await categories()).toContainEqual({
+      value: 'Biologics',
+      label: 'Biologic medicines',
+    });
+    expect(
+      await sql(
+        "SELECT action FROM audit_logs WHERE object_type='MARKETPLACE_CATEGORY'",
+      ),
+    ).toHaveLength(3);
+  });
+
   it.each([
     ['prescription', 'insurers', 'reviewed-plan'],
     ['marketplace', 'categories', 'Radiopharmaceuticals'],

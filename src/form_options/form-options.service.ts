@@ -43,6 +43,13 @@ export async function managedValue(
   return value;
 }
 
+type MarketplaceCategory = {
+  value: string;
+  label: string;
+  position: number;
+  active: boolean;
+};
+
 @Injectable()
 export class FormOptionsService {
   constructor(
@@ -150,6 +157,69 @@ export class FormOptionsService {
     return ResponseHelper.Success('Options loaded', {
       context,
       options: { [groups[context]]: options },
+    });
+  }
+
+  async listMarketplaceCategories() {
+    const items = await this.db.manager.query<MarketplaceCategory[]>(
+      "SELECT value,label,position,active FROM form_options WHERE context='marketplace' ORDER BY position,label,value",
+    );
+    return ResponseHelper.Success('Marketplace categories loaded.', { items });
+  }
+
+  async saveMarketplaceCategory(
+    details: Pick<MarketplaceCategory, 'label' | 'position'>,
+    actorId: string,
+    ip: string,
+    update?: Pick<MarketplaceCategory, 'value' | 'active'>,
+  ) {
+    const label = details.label.trim().normalize('NFC');
+    if (!label || /\p{Cc}/u.test(label))
+      contractError(
+        422,
+        'INVALID_CATEGORY_NAME',
+        'Enter a valid category name.',
+      );
+    return this.db.transaction(async (manager) => {
+      const value = update?.value ?? label;
+      const [category] = update
+        ? await manager.query<MarketplaceCategory[]>(
+            "WITH changed AS (UPDATE form_options SET label=$2,position=$3,active=$4 WHERE context='marketplace' AND value=$1 RETURNING value,label,position,active) SELECT * FROM changed",
+            [value, label, details.position, update.active],
+          )
+        : await manager.query<MarketplaceCategory[]>(
+            "INSERT INTO form_options(context,value,label,position,active) VALUES ('marketplace',$1,$2,$3,true) ON CONFLICT (context,value) DO NOTHING RETURNING value,label,position,active",
+            [value, label, details.position],
+          );
+      if (!category) {
+        if (update)
+          contractError(
+            404,
+            'CATEGORY_NOT_FOUND',
+            'This category could not be found.',
+          );
+        contractError(
+          409,
+          'CATEGORY_EXISTS',
+          'This category already exists. Edit it in the list to make changes.',
+        );
+      }
+      await manager.query(
+        'INSERT INTO audit_logs(user_id,action,description,object_type,ip_address) VALUES ($1,$2,$3,$4,$5)',
+        [
+          actorId,
+          update
+            ? 'MARKETPLACE_CATEGORY_UPDATED'
+            : 'MARKETPLACE_CATEGORY_CREATED',
+          JSON.stringify(category),
+          'MARKETPLACE_CATEGORY',
+          ip || 'unknown',
+        ],
+      );
+      return ResponseHelper.Success(
+        update ? 'Category saved.' : 'Category added.',
+        category,
+      );
     });
   }
 
