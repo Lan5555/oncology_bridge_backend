@@ -172,8 +172,14 @@ export class MedicineService {
       );
     if (dto.gtin !== undefined && !validateGtin(dto.gtin))
       throw new BadRequestException('gtin must be a valid GTIN-14');
+    if (
+      dto.brand !== undefined &&
+      dto.brand_name !== undefined &&
+      dto.brand.trim() !== dto.brand_name.trim()
+    )
+      throw new BadRequestException('Provide one brand name.');
     for (const [field, value] of Object.entries(dto)) {
-      if (typeof value === 'string' && !value.trim())
+      if (field !== 'strength' && typeof value === 'string' && !value.trim())
         throw new BadRequestException(`${field} must not be blank`);
     }
     return this.dataSource.transaction(async (manager) => {
@@ -192,10 +198,14 @@ export class MedicineService {
           throw new BadRequestException(
             'Choose whether a prescription is required.',
           );
+      }
+      if (
+        dto.prescription_required !== undefined ||
+        dto.storage_temperature !== undefined
+      )
         await manager.query(
           "SELECT pg_advisory_xact_lock(hashtext('oncology-marketplace-stock'))",
         );
-      }
       const row = await medicines.findOne({
         where: { id },
         lock: { mode: 'pessimistic_write' },
@@ -211,13 +221,45 @@ export class MedicineService {
       await this.assertNoForeignStock(manager, id, actor.facilityId);
       if (dto.generic_name !== undefined)
         row.generic_name = dto.generic_name.trim();
-      if (dto.brand !== undefined) row.brand_name = dto.brand.trim();
-      if (dto.strength !== undefined) row.strength = dto.strength.trim();
+      const brand = dto.brand_name ?? dto.brand;
+      if (brand !== undefined) row.brand_name = brand.trim();
+      if (dto.manufacturer !== undefined)
+        row.manufacturer = dto.manufacturer.trim();
+      if (dto.dosage_form !== undefined)
+        row.dosage_form = dto.dosage_form.trim();
+      const previousStorage = row.storage_temperature;
+      if (dto.storage_temperature !== undefined)
+        row.storage_temperature = dto.storage_temperature.trim();
+      if (dto.strength !== undefined) row.strength = dto.strength?.trim() ?? '';
       if (dto.gtin !== undefined) row.gtin = dto.gtin;
       const previousRequirement = row.prescription_required;
       if (dto.prescription_required !== undefined)
         row.prescription_required = dto.prescription_required;
-      const saved = await medicines.save(row);
+      let saved: Medicine;
+      try {
+        saved = await medicines.save(row);
+      } catch (error) {
+        const pgError = error as {
+          driverError?: { code?: string };
+          code?: string;
+        };
+        if (
+          dto.gtin !== undefined &&
+          (pgError?.driverError?.code ?? pgError?.code) === '23505'
+        )
+          throw new ConflictException(
+            'This GTIN already belongs to another medicine.',
+          );
+        throw error;
+      }
+      if (
+        dto.storage_temperature !== undefined &&
+        previousStorage !== saved.storage_temperature
+      )
+        await manager.query(
+          'UPDATE marketplace_listings SET storage=$2 WHERE inventory_item_id IN (SELECT id FROM inventory WHERE medicine_id=$1)',
+          [id, saved.storage_temperature],
+        );
       const requirementAudit =
         dto.prescription_required === undefined
           ? ''

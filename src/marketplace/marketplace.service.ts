@@ -77,6 +77,7 @@ function listingRevision(row: SellerListingRow): string {
         row.price_kobo,
         row.quantity,
         row.description,
+        row.storage,
         row.prescription_required,
         row.clinical_rx,
         row.status,

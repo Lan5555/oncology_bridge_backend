@@ -1,5 +1,7 @@
 import { matchers } from '../../test/matchers';
 import { transactionQueryBuilder } from '../../test/typeorm-query-builder';
+import { ValidationPipe } from '@nestjs/common';
+import { PatchMedicineCatalogDto } from './dto/patch-medicine-catalog.dto';
 import { DataSource, Repository } from 'typeorm';
 import { MedicineService } from './medicine.service';
 import { Medicine } from './entities/medicine.entity';
@@ -19,6 +21,7 @@ describe('facility catalogue ownership', () => {
   let foreignStock: boolean;
   let catalogueActor: jest.Mock;
   let auditSave: jest.Mock;
+  let query: jest.Mock;
   beforeEach(() => {
     medicine = {
       id: 'drug',
@@ -34,10 +37,11 @@ describe('facility catalogue ownership', () => {
     };
     foreignStock = false;
     auditSave = jest.fn();
+    query = jest.fn().mockResolvedValue([]);
     const manager = {
       createQueryBuilder: () =>
         transactionQueryBuilder(() => Promise.resolve([])),
-      query: jest.fn().mockResolvedValue([]),
+      query,
       getRepository: (entity: unknown) =>
         entity === Medicine
           ? repo
@@ -93,6 +97,51 @@ describe('facility catalogue ownership', () => {
     await service.remove('drug', 'staff', 'ip');
     expect(repo.softDelete).toHaveBeenCalledWith({ id: 'drug' });
   });
+  it('accepts the catalogue editor fields through the whitelist and updates linked listing storage', async () => {
+    const pipe = new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    });
+    const meta = { type: 'body' as const, metatype: PatchMedicineCatalogDto };
+    const payload = {
+      brand_name: 'Reviewed brand',
+      manufacturer: 'Manufacturer',
+      dosage_form: 'Tablet',
+      storage_temperature: 'Store at room temperature',
+      strength: null,
+    };
+    await expect(
+      pipe.transform({ ...payload, catalog_facility_id: 'other' }, meta),
+    ).rejects.toMatchObject({ status: 400 });
+    const dto = (await pipe.transform(
+      payload,
+      meta,
+    )) as PatchMedicineCatalogDto;
+    const result = await service.update('drug', dto, 'staff', 'ip');
+    expect(result.data).toMatchObject({
+      ...payload,
+      brand: payload.brand_name,
+      strength: '',
+    });
+    expect(query).toHaveBeenCalledWith(
+      'UPDATE marketplace_listings SET storage=$2 WHERE inventory_item_id IN (SELECT id FROM inventory WHERE medicine_id=$1)',
+      ['drug', payload.storage_temperature],
+    );
+  });
+
+  it('rejects conflicting legacy and canonical brand names', async () => {
+    await expect(
+      service.update(
+        'drug',
+        { brand: 'Old', brand_name: 'New' },
+        'staff',
+        'ip',
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(repo.save).not.toHaveBeenCalled();
+  });
+
   it('rejects classification changes by facility catalogue editors', async () => {
     await expect(
       service.update('drug', { prescription_required: false }, 'staff', 'ip'),
