@@ -1,6 +1,8 @@
 import {
   Body,
   Controller,
+  Delete,
+  Header,
   Get,
   Headers,
   HttpCode,
@@ -75,6 +77,24 @@ export class MarketplaceController {
     return this.service.updateListing(req.user.id, id, body, images ?? [], ip);
   }
 
+  @Post('invoices/:reference/patient-link')
+  @Header('Cache-Control', 'private, no-store')
+  createPatientLink(
+    @Req() req: MarketplaceRequest,
+    @Param('reference') reference: string,
+  ) {
+    return this.service.createPatientLink(reference, req.user.id);
+  }
+
+  @Delete('invoices/:reference/patient-link')
+  @Header('Cache-Control', 'private, no-store')
+  revokePatientLink(
+    @Req() req: MarketplaceRequest,
+    @Param('reference') reference: string,
+  ) {
+    return this.service.revokePatientLink(reference, req.user.id);
+  }
+
   @Post('checkout')
   @HttpCode(200)
   checkout(
@@ -83,6 +103,18 @@ export class MarketplaceController {
     @Body() body: CheckoutDto,
   ) {
     return this.service.checkout(req.user.id, key, body);
+  }
+}
+
+@Controller('api/marketplace/patient-checkout')
+export class PatientCheckoutController {
+  constructor(private readonly service: MarketplaceService) {}
+
+  @Post()
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  open(@Body() body: { token?: unknown; code?: unknown }) {
+    return this.service.patientInvoice(body?.token, body?.code);
   }
 }
 

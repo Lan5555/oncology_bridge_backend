@@ -187,6 +187,7 @@ describe('frontend contract with JWT sessions and PostgreSQL records', () => {
     request(app.getHttpServer()).get(url).set('Authorization', token(n));
   const prescription = () => ({
     patient_ref: 'patient-pseudonym',
+    description: 'Recorded prescription notes.',
     icd10: 'C50.9',
     tnm_stage: 'T2 N0 M0',
     insurer: 'reviewed-plan',
@@ -584,7 +585,7 @@ describe('frontend contract with JWT sessions and PostgreSQL records', () => {
       );
   };
   const reviewGet = (url: string, n = 13) => get(url, n);
-  it('persists an optional description across creation, lists and review, and revisions change when it is edited', async () => {
+  it('persists the prescription description across creation, lists and review, and revisions change when it is edited', async () => {
     await reviewAccess();
     const created = jsonAt(
       (
@@ -636,15 +637,8 @@ describe('frontend contract with JWT sessions and PostgreSQL records', () => {
       'Changed instructions.',
     );
   });
-  it('allows missing/blank descriptions and rejects non-text or oversized descriptions', async () => {
-    for (const description of [undefined, '   ', null]) {
-      const created = await post('/api/prescriptions', {
-        ...prescription(),
-        description,
-      }).expect(201);
-      expect(jsonAt(created.body, 'data', 'description')).toBeNull();
-    }
-    for (const description of [42, 'x'.repeat(2001)])
+  it('rejects missing, blank, non-text and oversized descriptions when creating a prescription', async () => {
+    for (const description of [undefined, '   ', null, 42, 'x'.repeat(2001)])
       await post('/api/prescriptions', {
         ...prescription(),
         description,

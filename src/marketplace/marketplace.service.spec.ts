@@ -22,6 +22,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { MarketplaceService, priceToKobo } from './marketplace.service';
+import {
+  MarketplaceController,
+  PatientCheckoutController,
+} from './marketplace.controller';
 import { OrderTrackingService } from '../orders/order-tracking.service';
 import { OrdersService } from '../orders/orders.service';
 import { OrderQueryDto } from '../orders/orders.dto';
@@ -113,6 +117,24 @@ describe('marketplace PostgreSQL behavior', () => {
     await pg.exec(
       readFileSync(resolve(process.cwd(), 'database/marketplace.sql'), 'utf8'),
     );
+    await pg.exec(`ALTER TABLE prescriptions ADD COLUMN patient_ref text, ADD COLUMN icd10 text,
+        ADD COLUMN tnm_stage text, ADD COLUMN insurer text,
+        ADD COLUMN created_at timestamptz DEFAULT now(), ADD COLUMN updated_at timestamptz DEFAULT now();
+      CREATE TABLE order_events(id uuid PRIMARY KEY,order_id uuid,at timestamptz);`);
+    for (const file of [
+      'prescription-review.sql',
+      'prescription-description.sql',
+    ]) {
+      await pg.exec(
+        readFileSync(resolve(process.cwd(), 'database', file), 'utf8'),
+      );
+    }
+    await pg.exec(
+      readFileSync(
+        resolve(process.cwd(), 'database/marketplace-patient-links.sql'),
+        'utf8',
+      ),
+    );
     await pg.exec(`CREATE TABLE storage_units(target_min numeric DEFAULT 2,target_max numeric DEFAULT 8);
       CREATE TABLE temperature_logs(recorded_at timestamptz DEFAULT now());`);
     await pg.exec(
@@ -148,6 +170,15 @@ describe('marketplace PostgreSQL behavior', () => {
     await pg.exec(
       readFileSync(
         resolve(process.cwd(), 'database/purchase-orders.sql'),
+        'utf8',
+      ),
+    );
+    await pg.exec(
+      readFileSync(
+        resolve(
+          process.cwd(),
+          'database/marketplace-prescription-delivery.sql',
+        ),
         'utf8',
       ),
     );
@@ -261,12 +292,18 @@ describe('marketplace PostgreSQL behavior', () => {
     );
     const module = await Test.createTestingModule({
       imports: [JwtModule.register({ secret: 'orders-test-only' })],
-      controllers: [BuyerOrdersController, AdminOrdersController],
+      controllers: [
+        BuyerOrdersController,
+        AdminOrdersController,
+        MarketplaceController,
+        PatientCheckoutController,
+      ],
       providers: [
         AuthGuard,
         NetworkAdminGuard,
         { provide: DataSource, useValue: db },
         { provide: OrdersService, useValue: orders },
+        { provide: MarketplaceService, useValue: service },
       ],
     }).compile();
     jwt = module.get(JwtService);
@@ -1623,6 +1660,177 @@ describe('marketplace PostgreSQL behavior', () => {
       matchers.stringMatching(/^OB-/),
     );
   });
+  it('moves the prescription to partial and full delivery from linked orders and backfills existing deliveries', async () => {
+    await query(
+      "INSERT INTO prescriptions(id,prescriber_id,pharmacy_facility_id,drug_id,qty,auth_status,order_stage) VALUES ($1,$2,$3,$4,3,'Approved','Waiting')",
+      [prescription, buyer, buyerFacility, medicine],
+    );
+    await admin();
+    const listingId = await listing();
+    const first = (
+      await checkout(listingId, 1, randomUUID(), {
+        prescriptionId: prescription,
+      })
+    ).data!;
+    const second = (
+      await checkout(listingId, 2, randomUUID(), {
+        prescriptionId: prescription,
+      })
+    ).data!;
+    const current = async () =>
+      (
+        await query(
+          'SELECT order_stage,auth_status,version FROM prescriptions WHERE id=$1',
+          [prescription],
+        )
+      )[0];
+    const deliver = async (purchase: typeof first) => {
+      await service.reconcile(purchase.reference);
+      const initial = (await orders.detail(other, purchase.orderId, true))
+        .data!;
+      const processing = await orders.fulfill(
+        other,
+        purchase.orderId,
+        {
+          status: 'PROCESSING',
+          note: 'Preparing order',
+          expectedVersion: initial.version,
+        },
+        '127.0.0.1',
+      );
+      const shipped = await orders.fulfill(
+        other,
+        purchase.orderId,
+        {
+          status: 'SHIPPED',
+          note: 'Order shipped',
+          carrier: 'Carrier',
+          trackingNumber: 'TRACK-1',
+          expectedVersion: processing.data!.version,
+        },
+        '127.0.0.1',
+      );
+      return orders.fulfill(
+        other,
+        purchase.orderId,
+        {
+          status: 'DELIVERED',
+          note: 'Order delivered',
+          expectedVersion: shipped.data!.version,
+        },
+        '127.0.0.1',
+      );
+    };
+    expect(await current()).toEqual({
+      order_stage: 'Waiting',
+      auth_status: 'Approved',
+      version: 1,
+    });
+    await deliver(first);
+    expect(await current()).toEqual({
+      order_stage: 'Partially delivered',
+      auth_status: 'Approved',
+      version: 2,
+    });
+    await deliver(second);
+    expect(await current()).toEqual({
+      order_stage: 'Delivered',
+      auth_status: 'Approved',
+      version: 3,
+    });
+
+    await query("UPDATE prescriptions SET order_stage='Waiting' WHERE id=$1", [
+      prescription,
+    ]);
+    const migration = readFileSync(
+      resolve(process.cwd(), 'database/marketplace-prescription-delivery.sql'),
+      'utf8',
+    );
+    await pg.exec(migration);
+    const reconciled = {
+      order_stage: 'Delivered',
+      auth_status: 'Approved',
+      version: 5,
+    };
+    expect(await current()).toEqual(reconciled);
+    await pg.exec(migration);
+    expect(await current()).toEqual(reconciled);
+  });
+  it('shares only the selected prescription with both credentials and rotates or revokes access', async () => {
+    const id = await listing();
+    expect(
+      (await service.browse(buyer, new ListingQueryDto())).data,
+    ).toMatchObject({ items: [{ id, medicineId: medicine }] });
+    await query(
+      "INSERT INTO prescriptions(id,prescriber_id,pharmacy_facility_id,drug_id,qty,auth_status,order_stage,patient_ref,description) VALUES ($1,$2,$3,$4,3,'Approved','Waiting','CARE-42','Saved directions')",
+      [prescription, buyer, buyerFacility, medicine],
+    );
+    const order = await checkout(id, 2, randomUUID(), {
+      prescriptionId: prescription,
+    });
+    const reference = order.data!.invoiceReference;
+    await expect(
+      service.createPatientLink(reference, other),
+    ).rejects.toMatchObject({ status: 404 });
+    const linkPath = '/api/marketplace/invoices/' + reference + '/patient-link';
+    await request(app.getHttpServer()).post(linkPath).send({}).expect(401);
+    const issued = await request(app.getHttpServer())
+      .post(linkPath)
+      .auth(token(buyer), { type: 'bearer' })
+      .send({})
+      .expect(201);
+    expect(issued.headers['cache-control']).toBe('private, no-store');
+    const link = issued.body as { token: string; code: string };
+    await request(app.getHttpServer())
+      .post('/api/marketplace/patient-checkout')
+      .send({ token: link.token })
+      .expect(404);
+    await expect(
+      service.patientInvoice(link.token, '0000000000000000'),
+    ).rejects.toMatchObject({ status: 404 });
+    paystack.verify.mockResolvedValueOnce({
+      status: 'pending',
+      reference: order.data!.reference,
+      currency: 'NGN',
+      amount: 200000,
+    });
+    const patientView = await service.patientInvoice(
+      link.token,
+      link.code.toLowerCase(),
+    );
+    expect(patientView).toMatchObject({
+      prescription: {
+        patient_ref: 'CARE-42',
+        description: 'Saved directions',
+        qty: 3,
+      },
+      payment: {
+        status: 'AWAITING_PAYMENT',
+        authorizationUrl: order.data!.authorizationUrl,
+      },
+    });
+    expect(patientView.prescription).not.toHaveProperty('id');
+    expect(patientView.payment).not.toHaveProperty('buyer_id');
+    const replacement = await service.createPatientLink(reference, buyer);
+    await expect(
+      service.patientInvoice(link.token, link.code),
+    ).rejects.toMatchObject({ status: 404 });
+    await service.revokePatientLink(reference, other);
+    await expect(
+      service.patientInvoice(replacement.token, replacement.code),
+    ).resolves.toHaveProperty('payment.status', 'PAID');
+    await service.revokePatientLink(reference, buyer);
+    await expect(
+      service.patientInvoice(replacement.token, replacement.code),
+    ).rejects.toMatchObject({ status: 404 });
+    const expiring = await service.createPatientLink(reference, buyer);
+    await query(
+      "UPDATE marketplace_patient_links SET expires_at=now()-interval '1 second'",
+    );
+    await expect(
+      service.patientInvoice(expiring.token, expiring.code),
+    ).rejects.toMatchObject({ status: 404 });
+  });
   it.each(['Approved', 'Cleared'])(
     'enforces prescription access, matching medicine, approval (%s), and remaining quantities',
     async (approval) => {
@@ -1663,6 +1871,7 @@ describe('marketplace PostgreSQL behavior', () => {
       ).rejects.toMatchObject({
         status: 422,
         response: {
+          code: 'PRESCRIPTION_QUANTITY_UNAVAILABLE',
           message: 'You can order up to 1 unit on this prescription.',
         },
       });
@@ -1672,6 +1881,15 @@ describe('marketplace PostgreSQL behavior', () => {
       expect((await query('SELECT quantity FROM inventory'))[0].quantity).toBe(
         8,
       );
+      await expect(
+        checkout(id, 1, randomUUID(), { prescriptionId: prescription }),
+      ).rejects.toMatchObject({
+        status: 422,
+        response: {
+          code: 'PRESCRIPTION_QUANTITY_UNAVAILABLE',
+          message: matchers.stringContaining('Review its balance'),
+        },
+      });
     },
   );
   it('keeps one reservation and reference after an initialization timeout', async () => {

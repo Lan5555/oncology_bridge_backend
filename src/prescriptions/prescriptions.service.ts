@@ -319,14 +319,20 @@ export class PrescriptionsService {
         );
       if (data.icd10 !== undefined && !isIcd10Input(data.icd10))
         contractError(422, 'INVALID_ICD10', ICD10_INPUT_MESSAGE);
-      if (
-        data.description !== undefined &&
-        data.description !== null &&
-        (typeof data.description !== 'string' || data.description.length > 2000)
-      )
-        throw new BadRequestException(
-          'description must be text of at most 2000 characters',
-        );
+      if (Object.hasOwn(data, 'description')) {
+        if (row.prescriber_id !== actorId)
+          throw new ForbiddenException(
+            'Only the prescribing doctor can edit the description.',
+          );
+        if (
+          typeof data.description !== 'string' ||
+          !data.description ||
+          data.description.length > 2000
+        )
+          throw new BadRequestException(
+            'Enter a prescription description of 1 to 2,000 characters.',
+          );
+      }
       if (
         data.tnm_stage !== undefined &&
         (typeof data.tnm_stage !== 'string' || data.tnm_stage.length > 80)

@@ -2,8 +2,10 @@ import { FlutterwaveService } from './flutterwave.service';
 import { SELLING_UNITS } from '../inventory/selling-unit';
 import { OrderTrackingService } from '../orders/order-tracking.service';
 import { listingExists } from './listing-exists';
+import { PRESCRIPTION_UNITS_USED } from '../prescriptions/prescription-balance';
 import {
   ForbiddenException,
+  NotFoundException,
   HttpException,
   Injectable,
   Logger,
@@ -13,7 +15,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type {
   ActorRow,
   BatchRow,
@@ -215,7 +217,7 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
         values,
       );
       const rows = await manager.query<ListingRow[]>(
-        `SELECT l.*,m.generic_name,m.brand_name,m.strength,m.prescription_required clinical_rx,
+        `SELECT l.*,i.medicine_id,m.generic_name,m.brand_name,m.strength,m.prescription_required clinical_rx,
         i.batch_number,to_char(i.expiry_date,'YYYY-MM-DD') expires_on,h.name seller_name,h.city,
         ${AVAILABLE} available,
         COALESCE((SELECT jsonb_agg(jsonb_build_object('id',p.id,'url',p.url,'alt',p.alt) ORDER BY p.position)
@@ -231,6 +233,7 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
         items: rows.map((r: ListingRow) => ({
           id: r.id,
           inventoryItemId: r.inventory_item_id,
+          medicineId: r.medicine_id,
           name: r.generic_name,
           brand: r.brand_name ?? '',
           strength: r.strength ?? '',
@@ -682,20 +685,20 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
         'PRESCRIPTION_NOT_APPROVED',
         'The prescription must be approved, accessible, unfulfilled and match this medicine.',
       );
-    const [used] = await manager.query<{ qty: number }[]>(
-      `SELECT COALESCE(sum(quantity),0)::int qty FROM marketplace_orders WHERE prescription_id=$1
-      AND ($2::uuid IS NULL OR id<>$2)
-      AND (reservation_state='CONSUMED' OR payment_status='PAID_REVIEW')`,
+    const [used] = await manager.query<{ qty: string }[]>(
+      `SELECT COALESCE(sum(o.quantity),0) qty FROM marketplace_orders o WHERE o.prescription_id=$1
+      AND ($2::uuid IS NULL OR o.id<>$2)
+      AND ${PRESCRIPTION_UNITS_USED}`,
       [id, excludeOrder ?? null],
     );
-    const remaining = Math.max(0, rx.qty - used.qty);
+    const remaining = Math.max(0, rx.qty - Number(used.qty));
     if (quantity > remaining)
       this.fail(
         422,
-        'PRESCRIPTION_NOT_APPROVED',
+        'PRESCRIPTION_QUANTITY_UNAVAILABLE',
         remaining
           ? `You can order up to ${remaining} ${remaining === 1 ? 'unit' : 'units'} on this prescription.`
-          : 'There are no units available on this prescription.',
+          : 'No units are available on this prescription. Review its balance in checkout to see what is using the units.',
       );
   }
 
@@ -1165,6 +1168,102 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  async createPatientLink(reference: string, actorId: string) {
+    await this.actor(this.db.manager, actorId);
+    const token = randomBytes(32).toString('base64url');
+    const code = randomBytes(8).toString('hex').toUpperCase();
+    const [link] = await this.db.query<{ expires_at: Date }[]>(
+      `INSERT INTO marketplace_patient_links (order_id, credential_hash, expires_at)
+        SELECT o.id, $3, now() + interval '7 days'
+        FROM marketplace_orders o JOIN prescriptions p ON p.id=o.prescription_id
+        JOIN users u ON u.id=o.buyer_id
+        WHERE o.invoice_reference=$1 AND o.buyer_id=$2
+          AND (p.prescriber_id=u.id OR p.pharmacy_facility_id=u.hospital_id)
+          AND upper(p.auth_status) IN ('APPROVED','CLEARED')
+        ON CONFLICT (order_id) DO UPDATE SET
+          credential_hash=excluded.credential_hash, expires_at=excluded.expires_at
+        RETURNING expires_at`,
+      [reference, actorId, this.patientCredential(token, code)],
+    );
+    if (!link)
+      throw new NotFoundException(
+        'No approved prescription can be shared for this invoice.',
+      );
+    return { token, code, expiresAt: link.expires_at };
+  }
+
+  async revokePatientLink(reference: string, actorId: string) {
+    await this.db.query(
+      `DELETE FROM marketplace_patient_links l USING marketplace_orders o
+        WHERE l.order_id=o.id AND o.invoice_reference=$1 AND o.buyer_id=$2`,
+      [reference, actorId],
+    );
+    return { revoked: true };
+  }
+
+  private patientCredential(token: string, code: string) {
+    return createHash('sha256')
+      .update(token + ':' + code)
+      .digest('hex');
+  }
+
+  async patientInvoice(token: unknown, code: unknown) {
+    const unavailable = () =>
+      new NotFoundException(
+        'This patient link or access code is invalid or has expired.',
+      );
+    if (
+      typeof token !== 'string' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(token) ||
+      typeof code !== 'string' ||
+      !/^[A-Fa-f0-9]{16}$/.test(code)
+    ) {
+      throw unavailable();
+    }
+    const [share] = await this.db.query<
+      {
+        buyer_id: string;
+        invoice_reference: string;
+        prescription: Record<string, unknown>;
+        payable: boolean;
+      }[]
+    >(
+      `SELECT o.buyer_id, o.invoice_reference,
+        upper(p.order_stage) NOT IN ('DELIVERED','DISPENSED','COMPLETED','CANCELLED','REJECTED') payable,
+        jsonb_build_object(
+          'patient_ref',p.patient_ref,'icd10',p.icd10,'description',p.description,'qty',p.qty,
+          'auth_status',p.auth_status,'order_stage',p.order_stage,'created_at',p.created_at,
+          'medicine',jsonb_build_object('generic_name',m.generic_name,'brand_name',m.brand_name,'strength',m.strength),
+          'pharmacy_name',h.name,'prescriber',jsonb_build_object('name',concat_ws(' ',staff.first_name,staff.last_name))
+        ) prescription
+        FROM marketplace_patient_links l JOIN marketplace_orders o ON o.id=l.order_id
+        JOIN prescriptions p ON p.id=o.prescription_id JOIN users u ON u.id=o.buyer_id
+        JOIN medicines m ON m.id=p.drug_id JOIN hospitals h ON h.id=p.pharmacy_facility_id
+        LEFT JOIN users staff ON staff.id=p.prescriber_id
+        WHERE l.credential_hash=$1 AND l.expires_at>now()
+          AND (p.prescriber_id=u.id OR p.pharmacy_facility_id=u.hospital_id)
+          AND upper(p.auth_status) IN ('APPROVED','CLEARED')`,
+      [this.patientCredential(token, code.toUpperCase())],
+    );
+    if (!share) throw unavailable();
+    const invoice = await this.invoice(share.invoice_reference, share.buyer_id);
+    if (!invoice) throw unavailable();
+    return {
+      prescription: share.prescription,
+      payment: {
+        items: invoice.items,
+        totalNaira: invoice.totalNaira,
+        status: invoice.status,
+        expiresAt: invoice.expiresAt,
+        paymentProvider: invoice.paymentProvider,
+        authorizationUrl:
+          share.payable && invoice.status === 'AWAITING_PAYMENT'
+            ? invoice.authorizationUrl
+            : null,
+      },
+    };
+  }
+
   async invoice(reference: string, actorId?: string) {
     let [order] = await this.db.query<OrderRow[]>(
       'SELECT * FROM marketplace_orders WHERE invoice_reference=$1',
@@ -1193,6 +1292,7 @@ export class MarketplaceService implements OnModuleInit, OnModuleDestroy {
       new Date(order.expires_at).getTime() <= Date.now();
     return {
       reference: order.invoice_reference,
+      canShareWithPatient: Boolean(order.prescription_id),
       status: expired ? 'EXPIRED' : order.payment_status,
       totalNaira: Number(order.total_kobo) / 100,
       items: [

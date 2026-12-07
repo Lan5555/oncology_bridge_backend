@@ -33,6 +33,7 @@ export class OperationalQueryDto {
   limit = 25;
   @IsOptional() @IsString() @MaxLength(200) q?: string;
   @IsOptional() @IsUUID() facilityId?: string;
+  @IsOptional() @IsUUID() medicineId?: string;
   @IsOptional() @IsString() @MaxLength(50) status?: string;
   @IsOptional()
   @IsIn(['all', 'expiry', 'quarantine', 'redistributed'])

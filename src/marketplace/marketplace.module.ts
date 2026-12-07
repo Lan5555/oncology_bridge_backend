@@ -6,6 +6,7 @@ import { EncryptionModule } from '../encryption/encryption.module';
 import {
   FlutterwavePaymentsController,
   MarketplaceController,
+  PatientCheckoutController,
   MarketplacePaymentsController,
 } from './marketplace.controller';
 import { MarketplaceService } from './marketplace.service';
@@ -16,6 +17,7 @@ import { PaystackService } from './paystack.service';
   imports: [ConfigModule, EncryptionModule, OrdersModule],
   controllers: [
     MarketplaceController,
+    PatientCheckoutController,
     MarketplacePaymentsController,
     FlutterwavePaymentsController,
   ],

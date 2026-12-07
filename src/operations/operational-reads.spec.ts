@@ -113,7 +113,7 @@ describe('operational reads with real JWTs and PostgreSQL queries', () => {
       CREATE TABLE invoice_items(id uuid PRIMARY KEY,invoice_id uuid,description text,quantity int,unit_price_naira numeric);
       CREATE TABLE marketplace_orders(id uuid PRIMARY KEY,invoice_reference text,facility_id uuid,payment_status text,total_kobo bigint,
         payment_reference text,paid_at timestamptz,created_at timestamptz DEFAULT now(),buyer_id uuid,snapshot jsonb,quantity int,unit_price_kobo bigint,
-        authorization_url text,inventory_item_id uuid,reservation_state text,expires_at timestamptz);
+        authorization_url text,inventory_item_id uuid,reservation_state text,expires_at timestamptz,prescription_id uuid);
       CREATE TABLE transfer_requests(id uuid PRIMARY KEY,from_hospital uuid,to_hospital uuid,medicine_id uuid,inventory_id uuid,quantity int,status text,
         approved_at timestamptz,created_at timestamptz DEFAULT now(),selling_unit text);
       CREATE TABLE scan_logs(id uuid PRIMARY KEY,inventory_id uuid,facility_id uuid,scanned_by uuid,gtin text,batch_number text,serial_number text,
@@ -411,6 +411,54 @@ describe('operational reads with real JWTs and PostgreSQL queries', () => {
         .expect(401);
     },
   );
+  it('reports remaining prescription units from consumed and payment-review orders only', async () => {
+    const get = () =>
+      request(app.getHttpServer() as import('node:http').Server)
+        .get('/api/prescriptions?tab=active&medicineId=' + id(21))
+        .set('Authorization', 'Bearer ' + facilityToken)
+        .expect(200);
+    const order = id(901);
+    const review = id(902);
+    const balance = async () =>
+      jsonAt((await get()).body, 'data', 'items', 0, 'remaining_quantity');
+    try {
+      await pg.query(
+        "INSERT INTO marketplace_orders(id,prescription_id,quantity,payment_status,reservation_state) VALUES ($1,$2,2,'AWAITING_PAYMENT','RESERVED')",
+        [order, id(41)],
+      );
+      expect(await balance()).toBe(2);
+      await pg.query(
+        "UPDATE marketplace_orders SET reservation_state='CONSUMED' WHERE id=$1",
+        [order],
+      );
+      expect(await balance()).toBe(2);
+      await pg.query(
+        "UPDATE marketplace_orders SET quantity=1,payment_status='PAID',buyer_id=$2,invoice_reference='OWN-INVOICE',reservation_state='CONSUMED' WHERE id=$1",
+        [order, id(503)],
+      );
+      expect(await balance()).toBe(1);
+      await pg.query(
+        "INSERT INTO marketplace_orders(id,prescription_id,quantity,payment_status,reservation_state,buyer_id,invoice_reference) VALUES ($1,$2,1,'PAID_REVIEW','RELEASED',$3,'OTHER-INVOICE')",
+        [review, id(41), id(12)],
+      );
+      expect(await balance()).toBe(0);
+      const response = await get();
+      expect(
+        jsonAt(response.body, 'data', 'items', 0, 'prescription_usage'),
+      ).toEqual({
+        used_quantity: 2,
+        payment_review_quantity: 1,
+        other_account_quantity: 1,
+        buyer_invoice_reference: 'OWN-INVOICE',
+      });
+      expect(JSON.stringify(response.body)).not.toContain('OTHER-INVOICE');
+    } finally {
+      await pg.query('DELETE FROM marketplace_orders WHERE id IN ($1,$2)', [
+        order,
+        review,
+      ]);
+    }
+  });
   it.each(paginatedEndpoints)(
     '%s searches before stable pagination and returns filtered totals and empty states',
     async (_resource, path) => {

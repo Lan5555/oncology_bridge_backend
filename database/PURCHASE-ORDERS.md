@@ -4,6 +4,8 @@ Apply `purchase-orders.sql` after `marketplace.sql`, `facility-registration.sql`
 
 Grant `admin.access` and `order.read` to authorized network administrator roles; add `order.manage` only for fulfillment operators. These permissions are assignable through the existing roles API. The migration does not grant privileges automatically. Facility administrators do not receive network scope, even with these grants. Network roles use the existing network-wide scope and MFA guard; there is no facility-scoped order administrator role in this implementation.
 
+Apply `marketplace-prescription-delivery.sql` after `purchase-orders.sql` and `prescription-review.sql`. Delivered marketplace orders update the linked prescription to Partially delivered or Delivered based on the quantity delivered. The migration also updates historical deliveries from their saved order records.
+
 ## API
 
 All five routes use the existing bearer access token. Buyer ownership comes from the token. `GET /api/orders` and `GET /api/orders/:orderId` only return the caller's marketplace purchases. Other buyers' IDs return 404. `GET /admin/api/orders` and `GET /admin/api/orders/:orderId` require network admin access and `order.read`. `PATCH /admin/api/orders/:orderId/fulfillment` requires network admin access and `order.manage`.
